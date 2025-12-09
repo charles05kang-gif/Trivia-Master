@@ -1,0 +1,882 @@
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
+import random
+import threading
+import pickle
+import os
+from collections import deque
+from datetime import datetime
+from questions import CATEGORIES 
+import platform
+try:
+    import winsound
+except Exception:
+    winsound = None
+try:
+    import simpleaudio as sa
+except Exception:
+    sa = None
+try:
+    from playsound import playsound as _playsound
+except Exception:
+    _playsound = None
+
+HIGHSCORE_FILE = os.path.join(os.path.dirname(__file__), "highscores.pkl")
+
+class TriviaApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Trivia Master")
+        self.root.config(bg="#f5f5dc")
+        W, H = 1000, 640
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        x, y = (sw - W)//2, (sh - H)//2
+        root.geometry(f"{W}x{H}+{x}+{y}")
+        root.minsize(900, 560)
+
+        self.bgm_playing = False
+        self._bgm_thread = None
+        self._bgm_backend = None  
+        self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
+
+        
+        self.colors = {
+            "bg": "#f5f5dc", "panel": "#d2b48c", "accent": "#556b2f",
+            "muted": "#8b8b7a", "success": "#006400", "danger": "#8b0000",
+            "button": "#a0522d", "card": "#fffaf0"
+        }
+        
+        self.cat_colors = {
+        "SCIENCE": "#4CAF50",
+        "TECHNOLOGY": "#2196F3",
+        "GEOGRAPHY":    "#A34296",
+        "ASTRONOMY":    "#FF9800"
+    
+        }
+
+        self.font_title = ("Georgia", 28, "bold")
+        self.font_main = ("Georgia", 16)
+        self.font_small = ("Georgia", 12)
+        self.font_button = ("Georgia", 12, "bold")
+
+        
+        self.player_name = None
+        self.questions = []
+        self.question_order = []
+        self.current_pointer = 0
+        self.answered = {}
+        self.recent_answers = deque(maxlen=10)
+        self.highscores = self._load_highscores()
+        self.score = 0
+        self.skip_limit = 3
+        self.skips_left = 3
+
+        self.MAX_TIME = 20
+        self.remaining_sec = self.MAX_TIME
+        self.timer_id = None
+        self.name_entry_frame = None
+        self.current_category = None
+        self.imported_categories = {}  
+        self.cat_menu = None  
+        self.sound_file = None 
+        self.sound_label = None
+
+        self.correct_img = self._load_image("Correct!.png")
+        self.wrong_img = self._load_image("Wrong!.png")
+ 
+        self._build_ui()
+        self._install_sound_wrappers()  
+        self.skip_label.pack_forget()
+
+        self.show_name_entry()
+        self.btn_cancel.pack_forget()
+
+    def cancel_quiz(self):
+        confirm = messagebox.askyesno(
+        "Cancel Quiz",
+        "Are you sure you want to cancel the quiz?"
+        )
+        if not confirm:
+            return  
+
+        self._stop_timer()
+        self.feedback_label.config(image="", text="")
+        self.show_name_entry()
+
+
+
+    # ---------------- UI Build ----------------
+    def _build_ui(self):
+        self.root.columnconfigure(0, weight=1)
+        self.root.rowconfigure(0, weight=1)
+        self.container = tk.Frame(self.root, bg=self.colors["bg"])
+        self.container.grid(sticky="nsew")
+        self.container.columnconfigure(0, weight=1)
+
+        self.header = tk.Frame(self.container, bg=self.colors["panel"], padx=16, pady=12)
+        self.header.pack(fill="x", padx=20, pady=(20,10))
+        self.title_label = tk.Label(self.header, text="🎯 Trivia Master", font=self.font_title, bg=self.colors["panel"], fg="black")
+        self.title_label.pack(side="left", anchor="w")
+        self.score_label = tk.Label(self.header, text="", font=self.font_main, bg=self.colors["panel"], fg=self.colors["accent"])
+        self.score_label.pack(side="right", padx=(0,12))
+
+        self.card = tk.Frame(self.container, bg=self.colors["card"], padx=18, pady=18)
+        self.card.pack(fill="both", expand=True, padx=20, pady=(0,20))
+        self.card.columnconfigure(0, weight=3)
+        self.card.columnconfigure(1, weight=1)
+
+        self.left = tk.Frame(self.card, bg=self.colors["card"])
+        self.left.grid(row=0, column=0, sticky="nsew", padx=(0,12))
+        self.left.columnconfigure(0, weight=1)
+
+        self.top_right_frame = tk.Frame(self.left, bg=self.colors["card"])
+        self.top_right_frame.pack(anchor="ne", pady=(0,10))
+        self.timer_label = tk.Label(self.top_right_frame, text=f"Time: {self.MAX_TIME}s", font=self.font_small, bg=self.colors["card"], fg=self.colors["accent"])
+        self.timer_label.pack(side="top", pady=(0,4))
+        self.progress_var = tk.DoubleVar(value=0.0)
+        self.progress_bar = ttk.Progressbar(self.top_right_frame, orient="horizontal", length=180, mode="determinate", variable=self.progress_var, maximum=100)
+        self.progress_bar.pack(side="top")
+
+        self.skip_label = tk.Label(
+            self.top_right_frame,
+            text="",
+            font=self.font_small,
+            bg=self.colors["card"],
+            fg=self.colors["accent"]
+        )
+
+
+        # Question and options
+        self.q_number_label = tk.Label(self.left, text="", font=self.font_small, bg=self.colors["card"], fg=self.colors["muted"])
+        self.q_number_label.pack(anchor="w")
+        self.question_text = tk.Label(self.left, text="", font=("Georgia", 18, "bold"), wraplength=620, justify="left", bg=self.colors["card"], fg="black")
+        self.question_text.pack(pady=(6,18), anchor="w")
+
+        self.options_frame = tk.Frame(self.left, bg=self.colors["card"])
+        self.options_frame.pack(fill="x", pady=(0,12))
+
+        # Navigation
+        self.nav_frame = tk.Frame(self.left, bg=self.colors["card"])
+        self.btn_back = tk.Button(self.nav_frame, text="◀ Back", font=self.font_button, bg=self.colors["button"], fg="white", command=self.go_back)
+        self.btn_skip = tk.Button(self.nav_frame, text="Skip ▶", font=self.font_button, bg=self.colors["muted"], fg="white", command=self.skip_question)
+        self.btn_cancel = tk.Button(
+        self.nav_frame,
+        text="Cancel",
+        font=self.font_button,
+        bg=self.colors["danger"],
+        fg="white",
+        command=self.cancel_quiz
+        )
+
+        self.right = tk.Frame(self.card, bg=self.colors["card"])
+        self.right.grid(row=0, column=1, sticky="nsew")
+        self.right.columnconfigure(0, weight=1)
+        self.player_label = tk.Label(self.right, text="Player: —", font=self.font_main, bg=self.colors["card"], fg="black")
+        self.player_label.pack(anchor="w")
+        self.cat_label = tk.Label(self.right, text="Category: —", font=self.font_small, bg=self.colors["card"], fg=self.colors["muted"])
+        self.cat_label.pack(anchor="w", pady=(0,12))
+
+        # Feedback PNG indicator (shown during gameplay)
+        self.feedback_label = tk.Label(self.right, bg=self.colors["card"])
+        self.feedback_label.pack(fill="both", expand=True, pady=(20,12))
+        
+        # Controls
+        self.controls_frame = tk.Frame(self.right, bg=self.colors["card"])
+        self.controls_frame.pack(fill="x", pady=(8,0))
+        tk.Button(self.controls_frame, text="New Game", command=self.reset_game, bg=self.colors["accent"], fg="black", font=self.font_button).pack(fill="x", pady=(0,4))
+        tk.Button(self.controls_frame, text="Export History", command=self.export_history, bg=self.colors["muted"], fg="white", font=self.font_button).pack(fill="x", pady=(0,4))
+        tk.Button(self.controls_frame, text="Clear Recent Changes", command=self._clear_history, bg=self.colors["danger"], fg="white", font=self.font_button).pack(fill="x", pady=(0,4))
+        tk.Button(self.controls_frame, text="View Highscores", bg=self.colors["button"], fg="white", font=self.font_button, command=self.view_highscores).pack(fill="x", pady=(0,4))
+
+    # ---------------- Name Entry ----------------
+    def show_name_entry(self):
+        if self.name_entry_frame:
+            self.name_entry_frame.destroy()
+        # Hide all quiz UI elements
+        self.nav_frame.pack_forget()
+        self.progress_bar.pack_forget()
+        self.timer_label.pack_forget()
+        self.feedback_label.pack_forget()
+        self.question_text.pack_forget()
+        self.q_number_label.pack_forget()
+        self.options_frame.pack_forget()
+        self.top_right_frame.pack_forget()
+        # Show controls on start menu
+        self.controls_frame.pack(fill="x", pady=(8,0))
+        
+        # Show name entry frame
+        self.name_entry_frame = tk.Frame(self.left, bg=self.colors["card"])
+        self.name_entry_frame.pack(fill="both", expand=True)
+
+        tk.Label(self.name_entry_frame, text="Enter your name", font=("Georgia", 20, "bold"), bg=self.colors["card"], fg="black").pack(pady=(20,8))
+        name_var = tk.StringVar()
+        entry = tk.Entry(self.name_entry_frame, font=("Georgia", 18), textvariable=name_var, justify="center")
+        entry.pack(ipady=6, pady=(0,12))
+        entry.focus()
+
+        tk.Label(self.name_entry_frame, text="Choose category", font=("Georgia", 18), bg=self.colors["card"], fg="black").pack()
+        all_categories = self.get_available_categories()
+        category_var = tk.StringVar(value=next(iter(all_categories)) if all_categories else "")
+        self.cat_menu = ttk.Combobox(self.name_entry_frame, textvariable=category_var, values=list(all_categories.keys()) + ["All"], state="readonly", font=("Georgia",16))
+        self.cat_menu.pack(pady=(6,12))
+
+        tk.Label(self.name_entry_frame, text="Time per question (sec)", font=("Georgia",18), bg=self.colors["card"], fg="black").pack()
+        time_var = tk.IntVar(value=self.MAX_TIME)
+        tk.Spinbox(self.name_entry_frame, from_=5, to=60, textvariable=time_var, width=6, font=("Georgia",16)).pack(pady=(6,12))
+        
+        # Import questions button
+        tk.Button(self.name_entry_frame, text="Import Questions (Pickle)", bg=self.colors["muted"], fg="white", font=self.font_small, command=self.import_questions_from_pickle).pack(pady=6)
+        # Choose custom sound (WAV)
+        tk.Button(self.name_entry_frame, text="Choose Sound (WAV)", bg=self.colors["muted"], fg="white", font=self.font_small, command=self.choose_sound_file).pack(pady=6)
+
+        def start():
+            name = name_var.get().strip()
+            if not name:
+                messagebox.showerror("Name required", "Please enter your name.")
+                return
+            self.player_name = name
+            self.player_label.config(text=f"Player: {self.player_name}")
+            self.current_category = category_var.get()
+            self.cat_label.config(text=f"Category: {self.current_category}")
+            self.MAX_TIME = int(time_var.get())
+            self.start_quiz(self.current_category)
+
+        tk.Button(self.name_entry_frame, text="Start Quiz", bg=self.colors["accent"], fg="black", font=self.font_button, command=start).pack(pady=10)
+
+        # Start bgm non-blocking (system handles looping)
+        try:
+            self._start_bgm()
+        except Exception:
+            pass
+
+    # ---------------- Quiz Engine ----------------
+    def start_quiz(self, category):
+        # Remove name entry
+        if self.name_entry_frame:
+            self.name_entry_frame.destroy()
+
+        # Show quiz UI elements
+        self.skips_left = self.skip_limit
+        self.skip_label.config(text=f"Skips Left: {self.skips_left}")
+        self.skip_label.pack(side="top", pady=(4,0))
+        self.top_right_frame.pack(anchor="ne", pady=(0,10))
+        self.q_number_label.pack(anchor="w")
+        self.question_text.pack(pady=(6,18), anchor="center")
+        self.options_frame.pack(fill="x", pady=(0,12))
+        self.nav_frame.pack(fill="x", pady=(6,0))
+        self.btn_back.pack(side="left", padx=(0,8))
+        self.btn_skip.pack(side="right")
+        self.btn_cancel.pack(side="left")
+        self.timer_label.pack(side="top")
+        self.progress_bar.pack(side="top")
+        self.feedback_label.pack(fill="both", expand=True, pady=(20,12))
+        self.controls_frame.pack_forget()  # hide menu buttons
+
+        # Load questions from all available categories
+        all_categories = self.get_available_categories()
+
+        if category == "All":
+            all_questions = [q for cat_qs in all_categories.values() for q in cat_qs]
+            if not all_questions:
+                messagebox.showinfo("No questions", "No questions available in any category.")
+                return
+            self.questions = random.sample(all_questions, min(30, len(all_questions)))
+        else:
+            self.questions = list(all_categories.get(category, []))
+            if not self.questions:
+                messagebox.showinfo("No questions", f"No questions found for category: {category}")
+                return
+
+        self.question_order = list(range(len(self.questions)))
+        random.shuffle(self.question_order)
+        self.current_pointer = 0
+
+        self.answered = {i: False for i in range(len(self.questions))}
+        self.correct_answers = {i: False for i in range(len(self.questions))}
+        self.recent_answers.clear()
+        self.score = 0
+        self._update_score_ui()
+
+        self._show_current_question()
+
+
+    # ---------------- Show Question ----------------
+    def _show_current_question(self):
+        self._stop_timer()
+        idx = self.question_order[self.current_pointer]
+        
+        # If navigating backward to an answered question, show it anyway; 
+        # otherwise, find next unanswered
+        if not self.answered[idx]:
+            pass  # show this unanswered question
+        else:
+            # If called from navigation (not from quiz logic), check if we're in quiz mode
+            # If we reached an answered question and it wasn't intentional back-navigation,
+            # find the next unanswered instead
+            if self.current_pointer == self.question_order.index(idx):
+                # This is the current position; if answered, find next unanswered
+                next_idx = self._find_next_unanswered(self.current_pointer)
+                if next_idx is None:
+                    self._finish_quiz()
+                    return
+                idx = next_idx
+                self.current_pointer = self.question_order.index(idx)
+        
+        qdata = self.questions[idx]
+        q_pos = self.current_pointer + 1
+        total = len(self.questions)
+        self.q_number_label.config(text=f"Question {q_pos}/{total}")
+        self.question_text.config(text=qdata["question"])
+
+        # Clear options
+        for w in self.options_frame.winfo_children():
+            w.destroy()
+        
+        # If question is already answered, show it as answered (disable options)
+        if self.answered[idx]:
+            tk.Label(self.options_frame, text="Already answered", font=self.font_small, 
+                    bg=self.colors["card"], fg=self.colors["muted"]).pack(pady=6)
+        else:
+            options = qdata.get("options", [])
+            # Debug: ensure options exist and are valid
+            if not options or not isinstance(options, list):
+                tk.Label(self.options_frame, text="Error: No options found", font=self.font_small, 
+                        bg=self.colors["card"], fg="red").pack(pady=6)
+            else:
+                for opt in options:
+                    opt_bg = self.cat_colors.get(self.current_category, self.colors["button"])
+                    btn = tk.Button(self.options_frame, text=opt, font=self.font_button, width=42, anchor="center",
+                        bg=opt_bg, fg="white",
+                        command=lambda choice=opt, qidx=idx: self._on_choice(qidx, choice))
+
+                    btn.pack(pady=6, fill="x")
+
+        # Enable Back button only if current question is unanswered
+        self._update_back_button_state()
+
+        self.remaining_sec = self.MAX_TIME
+        self._start_timer()
+        # Progress is based on how many questions have been answered (correct or wrong)
+        self.progress_var.set((sum(1 for v in self.answered.values() if v)/len(self.questions))*100)
+
+    # ---------------- Choice Handling ----------------
+    def _on_choice(self, qidx, selected):
+        correct = self.questions[qidx]["answer"]
+        is_correct = (selected == correct)
+        # Mark as answered (counts progress) and record correctness
+        self.answered[qidx] = True
+        if is_correct:
+            self.correct_answers[qidx] = True
+        # Remove point calculations — record correctness only
+        if is_correct:
+            self._set_feedback('correct')
+        else:
+            self._set_feedback('wrong')
+
+        # play custom sound (if selected) or bell
+        try:
+            self.play_sound()
+        except Exception:
+            try:
+                self.root.bell()
+            except Exception:
+                pass
+
+        self.recent_answers.appendleft((self.player_name, qidx, selected, correct, is_correct))
+        self._refresh_history()
+        self._update_score_ui()
+        # Disable Back button immediately after answering
+        self._set_button_state(self.btn_back, 'disabled')
+        self.root.after(1200, self._advance_to_next_unanswered)
+
+    # ---------------- Feedback Indicator ----------------
+    def _set_feedback(self, icon):
+        img = self.correct_img if icon=='correct' else self.wrong_img
+        if img:
+            self.feedback_label.config(image=img)
+            self.feedback_label._img_ref = img
+        else:
+            self.feedback_label.config(image='', text=icon.capitalize(), font=self.font_title)
+
+    # ---------------- Timer ----------------
+    def _start_timer(self):
+        self.timer_label.config(text=f"Time: {int(self.remaining_sec)}s")
+        self._tick()
+    def _tick(self):
+        self.timer_label.config(text=f"Time: {int(self.remaining_sec)}s")
+        if self.remaining_sec <= 0:
+            self._on_choice(self.question_order[self.current_pointer], "")
+            return
+        self.remaining_sec -= 1
+        self.timer_id = self.root.after(1000, self._tick)
+    def _stop_timer(self):
+        if self.timer_id:
+            try: self.root.after_cancel(self.timer_id)
+            except: pass
+            self.timer_id = None
+
+    # ---------------- Navigation ----------------
+    def _advance_to_next_unanswered(self):
+        next_ptr = (self.current_pointer + 1) % len(self.question_order)
+        start = next_ptr
+        found = None
+        while True:
+            idx = self.question_order[next_ptr]
+            if not self.answered[idx]:
+                found = idx
+                break
+            next_ptr = (next_ptr+1) % len(self.question_order)
+            if next_ptr == start:
+                break
+        if found is None:
+            self._finish_quiz()
+            return
+        self.current_pointer = self.question_order.index(found)
+        self._show_current_question()
+    def _find_next_unanswered(self, start_pointer):
+        for p in range(len(self.question_order)):
+            idx = self.question_order[(start_pointer+p)%len(self.question_order)]
+            if not self.answered[idx]: return idx
+        return None
+
+    def _update_back_button_state(self):
+        """Disable Back button if current question is already answered."""
+        try:
+            idx = self.question_order[self.current_pointer]
+            if self.answered[idx]:
+                self._set_button_state(self.btn_back, 'disabled')
+            else:
+                self._set_button_state(self.btn_back, 'normal')
+        except Exception:
+            pass
+
+    def _set_button_state(self, button, state):
+        """Helper to enable/disable a button."""
+        button.config(state=state)
+
+    def go_back(self):
+        """Move backward through questions (including answered ones). Only for navigation."""
+        if self.current_pointer > 0:
+            self.current_pointer -= 1
+        else:
+            self.current_pointer = len(self.question_order) - 1
+        self._show_current_question()
+
+    def skip_question(self):
+        if self.skips_left <= 0:
+            return
+
+        self.skips_left -= 1
+        self.skip_label.config(text=f"Skips Left: {self.skips_left}")
+
+        total = len(self.question_order)
+        for step in range(1,total+1):
+            ptr = (self.current_pointer+step)%total
+            idx = self.question_order[ptr]
+            if not self.answered[idx]:
+                self.current_pointer = ptr
+            self._show_current_question()
+            return
+        self._finish_quiz()
+
+
+    # ---------------- Finish ----------------
+    def _finish_quiz(self):
+        self._stop_timer()
+        total = len(self.questions)
+        correct_count = sum(1 for v in self.correct_answers.values() if v)
+        answered_count = sum(1 for v in self.answered.values() if v)
+
+        # Check if all questions have been answered (correct or wrong)
+        if answered_count >= total:
+            # All answered, show complete message and return to start menu
+            messagebox.showinfo("Quiz Complete", f"{self.player_name}, Answered: {answered_count}/{total} | Correct: {correct_count}")
+            entry = {"name": self.player_name, "score": correct_count, "category": self.current_category, "when": datetime.now().isoformat()}
+            self.highscores.append(entry)
+            self._save_highscores()
+            self.show_name_entry()
+        else:
+            # Some questions remain unanswered; allow returning to them
+            remaining = total - answered_count
+            response = messagebox.askyesno("Quiz Status", f"Answered: {answered_count}/{total}\n{remaining} question(s) remaining.\n\nContinue to answer remaining questions?")
+            if response:
+                # Find and navigate to the first unanswered question
+                next_idx = self._find_next_unanswered(0)
+                if next_idx is not None:
+                    self.current_pointer = self.question_order.index(next_idx)
+                    self._show_current_question()
+            else:
+                # User chose not to continue; mark remaining unanswered as wrong and return to start
+                for idx in self.question_order:
+                    if not self.answered.get(idx, False):
+                        # mark unanswered as answered and wrong
+                        self.answered[idx] = True
+                        correct_ans = self.questions[idx].get("answer", "")
+                        self.recent_answers.appendleft((self.player_name, idx, "", correct_ans, False))
+                # recompute counts and save
+                answered_count = sum(1 for v in self.answered.values() if v)
+                correct_count = sum(1 for v in self.correct_answers.values() if v)
+                entry = {"name": self.player_name, "score": correct_count, "category": self.current_category, "when": datetime.now().isoformat()}
+                self.highscores.append(entry)
+                self._save_highscores()
+                self.show_name_entry()
+
+    # ---------------- Import Questions ----------------
+    def import_questions_from_pickle(self):
+        """Open file dialog to import questions from a pickle file."""
+        file_path = filedialog.askopenfilename(
+            title="Select pickle file with questions",
+            filetypes=[("Pickle files", "*.pkl"), ("All files", "*.*")],
+            initialdir=os.path.dirname(__file__)
+        )
+
+        if not file_path:
+            return
+        
+        try:
+            with open(file_path, "rb") as f:
+                imported_data = pickle.load(f)
+            
+            # Handle different pickle formats
+            if isinstance(imported_data, dict):
+                # Assume it's {category_name: [questions_list]}
+                self.imported_categories.update(imported_data)
+                messagebox.showinfo("Success", f"Imported {len(imported_data)} categories from {os.path.basename(file_path)}")
+                
+                # Update the dropdown menu with new categories
+                if self.cat_menu:
+                    all_categories = self.get_available_categories()
+                    self.cat_menu['values'] = list(all_categories.keys()) + ["All"]
+                    # Set to first imported category if available
+                    if imported_data:
+                        self.cat_menu.set(next(iter(imported_data)))
+        
+                for cat in imported_data:
+                    if cat not in self.cat_colors:
+                        default_colors = ["#1656AA", "#9C27B0", "#CE2457", "#C0A610", "#46EEBC", "#5BBD48"]
+                        self.cat_colors[cat] = random.choice(default_colors)
+            else:
+                messagebox.showerror("Error", "Pickle file must contain a dictionary of categories.")
+        except Exception as e:
+            messagebox.showerror("Error", f"Failed to import: {str(e)}")
+        
+    # ---------------- Sound Helpers ----------------
+    def _install_sound_wrappers(self):
+        """Wrap winsound.PlaySound and playsound to preserve/restore bgm when effects are played."""
+        try:
+            if winsound:
+                original = winsound.PlaySound
+                def _wrapped_winsound_play(sound, flags=0):
+                    # If playing other sound while winsound is used for bgm, stop loop, play effect sync, restart loop
+                    try:
+                        bgm_path = self._get_bgm_path()
+                        if self._bgm_backend == 'winsound' and sound and os.path.abspath(str(sound)) != os.path.abspath(bgm_path):
+                            # Stop bgm loop
+                            try: original(None, winsound.SND_PURGE)
+                            except Exception: pass
+                            # Force synchronous playback for the effect so we can restart the bgm afterward
+                            try:
+                                sync_flags = flags | getattr(winsound, "SND_SYNC", 0)
+                                res = original(sound, sync_flags)
+                                return res
+                            finally:
+                                if getattr(self, 'bgm_playing', False):
+                                    try:
+                                        original(bgm_path, winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_LOOP)
+                                    except Exception:
+                                        pass
+                        else:
+                            return original(sound, flags)
+                    except Exception:
+                        # fallback to original behavior
+                        try:
+                            return original(sound, flags)
+                        except Exception:
+                            return None
+                winsound.PlaySound = _wrapped_winsound_play
+        except Exception:
+            pass
+
+        try:
+            if _playsound:
+                original_ps = _playsound
+                def _wrapped_playsound(path, block=True):
+                    try:
+                        bgm_path = self._get_bgm_path()
+                        # If playsound is used for our bgm and playing a distinct effect, safely stop and resume
+                        if self._bgm_backend == 'playsound' and path and os.path.abspath(path) != os.path.abspath(bgm_path):
+                            was_playing = getattr(self, 'bgm_playing', False)
+                            if was_playing:
+                                self.bgm_playing = False
+                                # join the background loop thread (short timeout)
+                                if getattr(self, '_bgm_thread', None) and self._bgm_thread.is_alive():
+                                    try: self._bgm_thread.join(timeout=0.6)
+                                    except Exception: pass
+                            try:
+                                return original_ps(path, block=block)
+                            finally:
+                                if was_playing:
+                                    self.bgm_playing = True
+                                    # restart bgm using same backend
+                                    try: self._start_bgm()
+                                    except Exception: pass
+                        else:
+                            return original_ps(path, block=block)
+                    except Exception:
+                        # fallback to original behavior
+                        try:
+                            return original_ps(path, block=block)
+                        except Exception:
+                            return None
+                # override module-level _playsound used elsewhere in this file
+                globals()['_playsound'] = _wrapped_playsound
+        except Exception:
+            pass
+
+    def _get_bgm_path(self):
+        """Return path to bgm.wav in project folder."""
+        return os.path.join(os.path.dirname(__file__), "bgm.wav")
+
+    def _start_bgm(self):
+        """Start a background loop playing the bgm.wav file using available backend."""
+        if getattr(self, 'bgm_playing', False):
+            return
+        bgm_path = self._get_bgm_path()
+        if not os.path.exists(bgm_path):
+            return
+        self.bgm_playing = True
+
+        # Prefer winsound on Windows (non-blocking with loop)
+        if winsound and platform.system().lower().startswith("win"):
+            try:
+                winsound.PlaySound(bgm_path, winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_LOOP)
+                self._bgm_backend = 'winsound'
+                return
+            except Exception:
+                # fall back to other methods if winsound failed
+                self._bgm_backend = None
+
+        # Prefer simpleaudio for cross-platform loop playback
+        if sa:
+            try:
+                wave_obj = sa.WaveObject.from_wave_file(bgm_path)
+                def loop():
+                    try:
+                        while getattr(self, 'bgm_playing', False):
+                            play_obj = wave_obj.play()
+                            play_obj.wait_done()
+                    except Exception:
+                        pass
+                self._bgm_thread = threading.Thread(target=loop, daemon=True)
+                self._bgm_thread.start()
+                self._bgm_backend = 'simpleaudio'
+                return
+            except Exception:
+                self._bgm_backend = None
+
+        # Last resort: playsound in a loop on a background thread
+        if _playsound:
+            def loop_ps():
+                while getattr(self, 'bgm_playing', False):
+                    try:
+                        _playsound(bgm_path)
+                    except Exception:
+                        break
+            self._bgm_thread = threading.Thread(target=loop_ps, daemon=True)
+            self._bgm_thread.start()
+            self._bgm_backend = 'playsound'
+
+    def _stop_bgm(self, join_timeout: float = 1.0):
+        """Stop bgm playback gracefully."""
+        self.bgm_playing = False
+        # Stop winsound if used
+        if self._bgm_backend == 'winsound' and winsound and platform.system().lower().startswith("win"):
+            try:
+                # Stop any winsound audio
+                winsound.PlaySound(None, winsound.SND_PURGE)
+            except Exception:
+                pass
+        # If we started a thread for sa/playsound, let it exit gracefully and join
+        if getattr(self, '_bgm_thread', None) and self._bgm_thread.is_alive():
+            try:
+                self._bgm_thread.join(timeout=join_timeout)
+            except Exception:
+                pass
+        self._bgm_thread = None
+        self._bgm_backend = None
+
+    def choose_sound_file(self):
+        """Open a file dialog to choose a WAV file for feedback."""
+        path = filedialog.askopenfilename(title="Select WAV sound file", filetypes=[("WAV files", "*.wav"), ("All files", "*.*")], initialdir=os.path.dirname(__file__))
+        if not path:
+            return
+        self.sound_file = path
+        # Update label if present
+        if hasattr(self, 'sound_label') and self.sound_label:
+            fname = os.path.basename(path)
+            self.sound_label.config(text=f"Sound: {fname}")
+
+    def play_sound(self, path=None):
+        """Play the provided WAV file (async). Falls back to tkinter bell if unavailable."""
+        snd = path or self.sound_file
+        if snd and os.path.exists(snd):
+            # Prefer simpleaudio if available (cross-platform WAV playback)
+            if sa:
+                try:
+                    def _play():
+                        try:
+                            wave_obj = sa.WaveObject.from_wave_file(snd)
+                            play_obj = wave_obj.play()
+                        except Exception:
+                            pass
+                    threading.Thread(target=_play, daemon=True).start()
+                    return
+                except Exception:
+                    pass
+            # Prefer winsound on Windows
+            if winsound:
+                try:
+                    def _play_effect_then_restart():
+                        try:
+                            winsound.PlaySound(snd, winsound.SND_FILENAME)
+                        except Exception:
+                            return
+                        # After effect finishes, restart bgm if it should be playing
+                        try:
+                            if getattr(self, 'bgm_playing', False):
+                                # restart via our manager (backend-aware)
+                                self._start_bgm()
+                        except Exception:
+                            pass
+                    threading.Thread(target=_play_effect_then_restart, daemon=True).start()
+                    return
+                except Exception:
+                    pass
+            # Fallback: playsound if available
+            if _playsound:
+                try:
+                    threading.Thread(target=lambda: _playsound(snd), daemon=True).start()
+                    return
+                except Exception:
+                    pass
+        # Fallback: simple bell
+        try:
+            self.root.bell()
+        except Exception:
+            pass
+    
+    def get_available_categories(self):
+        """Return all available categories (default + imported)."""
+        all_cats = {**CATEGORIES, **self.imported_categories}
+        return all_cats
+
+    # ---------------- Highscores ----------------
+    def _load_highscores(self):
+        if os.path.exists(HIGHSCORE_FILE):
+            try:
+                with open(HIGHSCORE_FILE,"rb") as f: return pickle.load(f)
+            except: return []
+        return []
+    def _save_highscores(self):
+        with open(HIGHSCORE_FILE,"wb") as f: pickle.dump(self.highscores, f)
+    def view_highscores(self):
+        top = tk.Toplevel(self.root)
+        top.title("Highscores")
+        top.config(bg=self.colors["bg"])
+        top.geometry("400x500")
+        lb = tk.Listbox(top, bg=self.colors["panel"], fg="white", font=("Georgia", 14))
+        lb.pack(fill="both", expand=True, padx=12, pady=12)
+        sorted_scores = sorted(self.highscores, key=lambda e:e["score"], reverse=True)
+        for e in sorted_scores[:30]:
+            lb.insert(tk.END, f"{e['name']} | {e['score']} pts | {e['category']}")
+
+    # ---------------- Clear Changes ----------------
+    def _refresh_history(self):
+        # History display removed
+        pass
+    def export_history(self):
+        f = filedialog.asksaveasfilename(defaultextension=".txt", filetypes=[("Text","*.txt")])
+        if not f: return
+        with open(f,"w", encoding="utf-8") as file:
+            for entry in self.recent_answers:
+                name, qidx, selected, correct, is_correct = entry
+                file.write(f"{qidx+1}. {selected} {'Correct' if is_correct else 'Wrong'}\n")
+        messagebox.showinfo("Exported", f"History saved to {f}")
+    def _clear_history(self):
+        if messagebox.askyesno("Confirm", "Clear recent changes?(Imported categories and sound file will be removed)"):
+            self.recent_answers.clear()
+            self.imported_categories.clear()
+            self.sound_file = None 
+            #Update category dropdown to show only default categories
+            if self.cat_menu:
+                 all_categories = self.get_available_categories()
+                 self.cat_menu['values'] = list(all_categories.keys())+["All"]
+                 if all_categories:
+                    self.cat_menu.set(next(iter(all_categories)))
+        messagebox.showinfo("Success", "Recent changes cleared: imported categories and sound will be removed.")
+
+    # ---------------- Score Update ----------------
+    def _update_score_ui(self):
+        # Show answered, correct and wrong counts
+        try:
+            total = len(self.questions)
+            answered = sum(1 for v in self.answered.values() if v)
+            correct = sum(1 for v in self.correct_answers.values() if v)
+            wrong = answered - correct
+            self.score_label.config(text=f"Answered: {answered}/{total} | Correct: {correct} | Wrong: {wrong}")
+        except Exception:
+            self.score_label.config(text="Answered: 0/0 | Correct: 0 | Wrong: 0")
+
+    # ---------------- Image Loader ----------------
+    def _load_image(self, path):
+        try:
+            # Construct full path relative to script directory
+            full_path = os.path.join(os.path.dirname(__file__), path)
+            print(f"Loading image from: {full_path}")
+            
+            # Use tkinter's PhotoImage which supports PNG/GIF without PIL.
+            # PhotoImage does not support arbitrary resizing; use subsample
+            # to downscale by integer factors when image is larger than target.
+            img = tk.PhotoImage(file=full_path)
+            try:
+                w = img.width()
+                h = img.height()
+                # make side image larger for better visibility
+                target = 180
+                if w > target or h > target:
+                    sx = max(1, int(w / target))
+                    sy = max(1, int(h / target))
+                    img = img.subsample(max(1, sx), max(1, sy))
+            except Exception:
+                pass
+            return img
+        except Exception as e:
+            print(f"Failed to load image {path}: {e}")
+            return None
+
+    # ---------------- Reset Game ----------------
+    def reset_game(self):
+        self._stop_timer()
+        self.show_name_entry()
+
+    # ---------------- Cleanup ----------------
+    def on_closing(self):
+        """Stop bgm and close the window."""
+        try:
+            self._stop_bgm()
+        except Exception:
+            pass
+        # finally close the window
+        try:
+            self.root.destroy()
+        except Exception:
+            # If destroy failed, force exit anyway
+            try:
+                os._exit(0)
+            except Exception:
+                pass
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = TriviaApp(root)
+    root.mainloop()
